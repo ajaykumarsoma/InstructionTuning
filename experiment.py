@@ -198,3 +198,73 @@ np.random.shuffle(TRAIN_DATA)
 
 # ── LoRA (same implementation as LoRA project) ────────────────────────────────
 class LoRALayer(nn.Module):
+    def __init__(self, layer, rank, alpha):
+        super().__init__()
+        self.layer = layer
+        for p in self.layer.parameters():
+            p.requires_grad = False
+        if isinstance(layer, Conv1D):
+            d_in, d_out = layer.weight.shape
+        else:
+            d_out, d_in = layer.weight.shape
+        self.scale  = alpha / rank
+        self.lora_A = nn.Parameter(torch.empty(d_in, rank))
+        self.lora_B = nn.Parameter(torch.zeros(rank, d_out))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x):
+        return self.layer(x) + (x @ self.lora_A @ self.lora_B) * self.scale
+
+def apply_lora(model, rank, alpha):
+    for blk in model.transformer.h:
+        attn = blk.attn
+        attn.c_attn = LoRALayer(attn.c_attn, rank, alpha)
+        attn.c_proj = LoRALayer(attn.c_proj, rank, alpha)
+    for p in model.parameters():
+        if not isinstance(p, nn.Parameter) or p.requires_grad:
+            pass
+    # Ensure only LoRA params are trainable
+    for name, p in model.named_parameters():
+        if "lora_A" not in name and "lora_B" not in name:
+            p.requires_grad = False
+        else:
+            p.requires_grad = True
+
+# ── Load model + tokeniser ────────────────────────────────────────────────────
+print("=" * 58)
+print("Instruction Tuning — GPT-2 + LoRA on Alpaca-style Data")
+print("=" * 58)
+print(f"\n  Train examples : {len(TRAIN_DATA)}")
+print(f"  Val examples   : {len(VAL_DATA)}")
+print(f"  Types          : {TYPES}")
+print(f"  LoRA rank      : {LORA_RANK}  alpha={LORA_ALPHA}")
+print(f"  Steps          : {TRAIN_STEPS}")
+
+print("\nLoading GPT-2 Small...")
+tokeniser = GPT2Tokenizer.from_pretrained("gpt2")
+tokeniser.pad_token = tokeniser.eos_token
+_base = GPT2LMHeadModel.from_pretrained("gpt2")
+_base.eval()
+
+def tokenise(text, max_len=128):
+    return tokeniser(text, return_tensors="pt", truncation=True,
+                     max_length=max_len, padding="max_length")
+
+# ── Evaluation helpers ────────────────────────────────────────────────────────
+def generate_response(model, instruction, max_new=MAX_NEW):
+    prompt = PROMPT_ONLY.format(instruction=instruction)
+    inp = tokeniser(prompt, return_tensors="pt")
+    with torch.no_grad():
+        out = model.generate(
+            **inp, max_new_tokens=max_new,
+            do_sample=False, pad_token_id=tokeniser.eos_token_id)
+    full = tokeniser.decode(out[0], skip_special_tokens=True)
+    # Extract what comes after "### Response:"
+    marker = "### Response:\n"
+    idx    = full.rfind(marker)
+    return full[idx + len(marker):].strip() if idx >= 0 else full.strip()
+
+def evaluate(model, verbose=False):
+    """Returns template_compliance, type_accuracy dict."""
+    model.eval()
+    compliant, correct_by_type = 0, {t: [] for t in TYPES}
