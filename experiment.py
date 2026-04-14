@@ -268,3 +268,113 @@ def evaluate(model, verbose=False):
     """Returns template_compliance, type_accuracy dict."""
     model.eval()
     compliant, correct_by_type = 0, {t: [] for t in TYPES}
+    for typ, instr, gold in VAL_DATA:
+        resp = generate_response(model, instr)
+        # Template compliance: response is non-empty and < 200 chars
+        compliant += int(len(resp) > 0 and len(resp) < 200)
+        # Correctness: does gold appear in the response (case-insensitive)?
+        correct_by_type[typ].append(int(gold.lower() in resp.lower()))
+        if verbose:
+            print(f"  [{typ:9s}] Q: {instr[:50]!r}")
+            print(f"            Expected: {gold!r}")
+            print(f"            Got     : {resp[:80]!r}")
+    compliance = compliant / len(VAL_DATA)
+    acc_by_type = {t: np.mean(v) if v else 0.0 for t, v in correct_by_type.items()}
+    return compliance, acc_by_type
+
+# ── Before fine-tuning ────────────────────────────────────────────────────────
+print("\n--- Before fine-tuning ---")
+base_compliance, base_acc = evaluate(_base, verbose=True)
+print(f"\n  Template compliance : {base_compliance:.0%}")
+for t, a in base_acc.items():
+    print(f"  {t:12s} accuracy: {a:.0%}")
+
+# ── Fine-tune ─────────────────────────────────────────────────────────────────
+print("\n--- Fine-tuning ---")
+model = copy.deepcopy(_base)
+apply_lora(model, LORA_RANK, LORA_ALPHA)
+n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+total   = sum(p.numel() for p in model.parameters())
+print(f"  Trainable: {n_train:,} ({100*n_train/total:.3f}% of {total:,})")
+
+opt = torch.optim.AdamW(
+    [p for p in model.parameters() if p.requires_grad], lr=LR)
+
+loss_hist = []
+for step in range(1, TRAIN_STEPS + 1):
+    # Sample a batch
+    batch_texts = np.random.choice(TRAIN_DATA, BATCH, replace=False).tolist()
+    enc = tokeniser(batch_texts, return_tensors="pt",
+                    truncation=True, max_length=128, padding="max_length")
+    ids = enc["input_ids"]
+    logits = model(ids).logits
+    # Shift for next-token prediction
+    loss = F.cross_entropy(
+        logits[:, :-1].reshape(-1, logits.size(-1)),
+        ids[:, 1:].reshape(-1),
+        ignore_index=tokeniser.pad_token_id)
+    opt.zero_grad(); loss.backward(); opt.step()
+    loss_hist.append(loss.item())
+    if step % 50 == 0:
+        print(f"  step {step:4d}/{TRAIN_STEPS} | loss={loss.item():.4f}")
+
+# ── After fine-tuning ─────────────────────────────────────────────────────────
+print("\n--- After fine-tuning ---")
+ft_compliance, ft_acc = evaluate(model, verbose=True)
+print(f"\n  Template compliance : {ft_compliance:.0%}")
+for t, a in ft_acc.items():
+    print(f"  {t:12s} accuracy: {a:.0%}")
+
+# ── Plots ─────────────────────────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+# 1: Training loss
+ax = axes[0]
+ax.plot(loss_hist, lw=1.5, color="#2563eb", alpha=0.7)
+smooth = lambda s, w=10: np.convolve(s, np.ones(w)/w, mode="valid")
+s = smooth(loss_hist)
+ax.plot(range(len(loss_hist)-len(s), len(loss_hist)), s, lw=2.5, color="#2563eb")
+ax.set_xlabel("Step"); ax.set_ylabel("Cross-entropy loss")
+ax.set_title("Training Loss\n(LoRA on Alpaca-style instruction data)", fontsize=10)
+ax.grid(alpha=0.3)
+
+# 2: Template compliance before/after
+ax = axes[1]
+ax.bar(["Before FT", "After FT"], [base_compliance, ft_compliance],
+       color=["#93c5fd", "#2563eb"], width=0.4)
+ax.set_ylim(0, 1.1); ax.set_ylabel("Template compliance rate")
+ax.set_title("Template Compliance\n(non-empty response < 200 chars)", fontsize=10)
+ax.grid(axis="y", alpha=0.3)
+for i, v in enumerate([base_compliance, ft_compliance]):
+    ax.text(i, v + 0.03, f"{v:.0%}", ha="center", fontsize=11, fontweight="bold")
+
+# 3: Per-type accuracy before/after
+ax = axes[2]
+x   = np.arange(len(TYPES)); w = 0.35
+ax.bar(x - w/2, [base_acc[t] for t in TYPES], w, label="Before FT", color="#93c5fd")
+ax.bar(x + w/2, [ft_acc[t]   for t in TYPES], w, label="After FT",  color="#2563eb")
+ax.set_xticks(x); ax.set_xticklabels(TYPES, rotation=20, ha="right", fontsize=9)
+ax.set_ylim(0, 1.1); ax.set_ylabel("Accuracy (gold in response)")
+ax.set_title("Per-Type Accuracy\n(does gold answer appear in response?)", fontsize=10)
+ax.legend(); ax.grid(axis="y", alpha=0.3)
+
+fig.suptitle(f"Instruction Tuning — GPT-2 Small + LoRA r={LORA_RANK}  "
+             f"({TRAIN_STEPS} steps, {n_train:,} trainable params)", fontsize=11)
+plt.tight_layout()
+fig.savefig(os.path.join(PLOTS_DIR, "instruction_tuning.png"),
+            dpi=150, bbox_inches="tight"); plt.close(fig)
+print("\n  Saved -> instruction_tuning.png")
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+print()
+print("=" * 58)
+print("EXPERIMENT COMPLETE")
+print("=" * 58)
+print(f"  Train examples    : {len(TRAIN_DATA)}  |  Val: {len(VAL_DATA)}")
+print(f"  LoRA rank         : {LORA_RANK}  |  Steps: {TRAIN_STEPS}")
+print(f"  Trainable params  : {n_train:,} ({100*n_train/total:.3f}%)")
+print(f"\n  Template compliance:  {base_compliance:.0%} → {ft_compliance:.0%}")
+for t in TYPES:
+    delta = ft_acc[t] - base_acc[t]
+    print(f"  {t:12s} acc: {base_acc[t]:.0%} → {ft_acc[t]:.0%}  ({delta:+.0%})")
+print(f"\nPlots -> {PLOTS_DIR}/")
